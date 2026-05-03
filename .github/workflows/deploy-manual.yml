@@ -1,0 +1,160 @@
+name: deploy-manual
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to deploy"
+        required: true
+        default: "main"
+      build_name:
+        description: "Human-readable build name"
+        required: true
+      build_number:
+        description: "Monotonic build number"
+        required: true
+      deploy_backend:
+        description: "Deploy backend"
+        required: true
+        default: "false"
+      deploy_mobile:
+        description: "Distribute mobile app"
+        required: true
+        default: "false"
+      deploy_web:
+        description: "Deploy web app"
+        required: true
+        default: "false"
+
+concurrency:
+  group: deploy-manual-${{ github.event.inputs.branch }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  predeploy:
+    runs-on: ubuntu-latest
+    outputs:
+      ok: ${{ steps.predeploy_gate.outputs.ok }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Predeploy gate
+        id: predeploy_gate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "branch=${{ github.event.inputs.branch }}"
+          echo "build_name=${{ github.event.inputs.build_name }}"
+          echo "build_number=${{ github.event.inputs.build_number }}"
+          echo "deploy_backend=${{ github.event.inputs.deploy_backend }}"
+          echo "deploy_mobile=${{ github.event.inputs.deploy_mobile }}"
+          echo "deploy_web=${{ github.event.inputs.deploy_web }}"
+
+          test -f .harness/archive/final_development_report.md
+
+          if [ -f package.json ]; then
+            npm ci
+            npm run lint --if-present
+            npm run typecheck --if-present
+            npm test --if-present
+          fi
+
+          if [ -x scripts/predeploy-gate.sh ]; then
+            scripts/predeploy-gate.sh
+          fi
+
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+  deploy-backend:
+    needs: predeploy
+    if: ${{ needs.predeploy.outputs.ok == 'true' && github.event.inputs.deploy_backend == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch }}
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x scripts/deploy-backend.sh
+          scripts/deploy-backend.sh "${{ github.event.inputs.build_name }}" "${{ github.event.inputs.build_number }}"
+
+      - name: Backend health check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -x scripts/check-backend-health.sh ]; then
+            scripts/check-backend-health.sh
+          fi
+
+  deploy-mobile:
+    needs: predeploy
+    if: ${{ needs.predeploy.outputs.ok == 'true' && github.event.inputs.deploy_mobile == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch }}
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Build mobile artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x scripts/build-mobile.sh
+          scripts/build-mobile.sh "${{ github.event.inputs.build_name }}" "${{ github.event.inputs.build_number }}"
+
+      - name: Distribute mobile artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x scripts/distribute-mobile.sh
+          scripts/distribute-mobile.sh
+
+  deploy-web:
+    needs: predeploy
+    if: ${{ needs.predeploy.outputs.ok == 'true' && github.event.inputs.deploy_web == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch }}
+
+      - name: Deploy web
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x scripts/deploy-web.sh
+          scripts/deploy-web.sh "${{ github.event.inputs.build_name }}" "${{ github.event.inputs.build_number }}"
